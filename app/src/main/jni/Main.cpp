@@ -10,6 +10,7 @@
 #include <iostream>
 #include <dlfcn.h>
 #include <cmath>
+#include <android/log.h>
 #include "Includes/Logger.h"
 #include "Includes/obfuscate.h"
 #include "Includes/Utils.hpp"
@@ -41,8 +42,8 @@ t_thread_attach p_thread_attach = nullptr;
 void* il2cppDomain = nullptr;
 
 // ---------- icalls ----------
-typedef void (*t_getPos)(void*, void*);
-typedef void (*t_getMatrix)(void*, void*);
+typedef void (*t_getPos)(void*, void*, void*);   // self, outVec, method
+typedef void (*t_getMatrix)(void*, void*, void*); // self, outMat, method
 typedef void (*t_glBegin)(int);
 typedef void (*t_glEnd)();
 typedef void (*t_glVertex3)(float,float,float);
@@ -62,6 +63,12 @@ t_glPush p_glPush = nullptr;
 t_glPop p_glPop = nullptr;
 t_glLoadPixelMatrix p_glLoadPixelMatrix = nullptr;
 
+void* gPosMethodInfo = nullptr;
+void* gW2CMethodInfo = nullptr;
+void* gProjMethodInfo = nullptr;
+void* gBonesMethodInfo = nullptr;
+void* gActiveMethodInfo = nullptr;
+
 // ---------- состояние ----------
 float gView[16] = {0};
 float gProj[16] = {0};
@@ -79,7 +86,7 @@ std::vector<BotBones> gBots;
 // ---------- il2cpp init ----------
 void initIl2cpp() {
     void* h = dlopen("libil2cpp.so", RTLD_LAZY);
-    if (!h) return;
+    if (!h) { __android_log_print(ANDROID_LOG_ERROR, "Mod_Menu", "dlopen fail"); return; }
     p_domain_get = (t_domain_get)dlsym(h, "il2cpp_domain_get");
     p_domain_get_assemblies = (t_domain_get_assemblies)dlsym(h, "il2cpp_domain_get_assemblies");
     p_assembly_get_image = (t_assembly_get_image)dlsym(h, "il2cpp_assembly_get_image");
@@ -110,9 +117,13 @@ void* findClass(const char* ns, const char* name) {
     return nullptr;
 }
 
-void* getMethodPtr(void* cls, const char* name, int argc) {
+void* getMethodInfo(void* cls, const char* name, int argc) {
     if (!cls || !p_class_get_method_from_name) return nullptr;
-    void* mi = p_class_get_method_from_name(cls, name, argc);
+    return p_class_get_method_from_name(cls, name, argc);
+}
+
+void* getMethodPtr(void* cls, const char* name, int argc) {
+    void* mi = getMethodInfo(cls, name, argc);
     if (!mi) return nullptr;
     return *(void**)mi;
 }
@@ -183,26 +194,24 @@ t_camRender orig_camRender = nullptr;
 
 void hook_camRender(void* cam, void* mi) {
     static bool logged = false;
-    if (!logged) { LOGI(OBFUSCATE("Camera.Render called cam=%p"), cam); logged = true; }
+    if (!logged) { __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "Camera.Render cam=%p", cam); logged = true; }
 
     if (orig_camRender) orig_camRender(cam, mi);
 
     if (cam) {
-        if (p_getW2C) p_getW2C(cam, gView);
-        if (p_getProj) p_getProj(cam, gProj);
-        gW = 2400;
-        gH = 1080;
+        if (p_getW2C) p_getW2C(cam, gView, gW2CMethodInfo);
+        if (p_getProj) p_getProj(cam, gProj, gProjMethodInfo);
         gCamReady = true;
         drawEsp();
     }
 }
 
-typedef void (*t_update)(void*);
+typedef void (*t_update)(void*, void*);
 t_update orig_botUpdate = nullptr;
 
-void hook_botUpdate(void* instance) {
+void hook_botUpdate(void* instance, void* mi) {
     static bool logged = false;
-    if (!logged) { LOGI(OBFUSCATE("BotDirector.Update called inst=%p"), instance); logged = true; }
+    if (!logged) { __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "BotDirector.Update inst=%p", instance); logged = true; }
 
     if (instance && espEnabled) {
         gBots.clear();
@@ -211,20 +220,10 @@ void hook_botUpdate(void* instance) {
             void* items = *(void**)((uintptr_t)list + 0x10);
             int count = *(int*)((uintptr_t)list + 0x18);
             if (items && count > 0) {
-                static void* smrBonesMI = nullptr;
-                if (!smrBonesMI) {
-                    void* smrCls = findClass("UnityEngine", "SkinnedMeshRenderer");
-                    if (smrCls) smrBonesMI = getMethodPtr(smrCls, "get_bones", 0);
-                }
-                static void* behActiveMI = nullptr;
-                if (!behActiveMI) {
-                    void* behCls = findClass("UnityEngine", "Behaviour");
-                    if (behCls) behActiveMI = getMethodPtr(behCls, "get_isActiveAndEnabled", 0);
-                }
                 typedef bool (*t_isActive)(void*, void*);
-                t_isActive fnIsActive = (t_isActive)behActiveMI;
+                t_isActive fnIsActive = (t_isActive)gActiveMethodInfo;
                 typedef void* (*t_getBones)(void*, void*);
-                t_getBones fnGetBones = (t_getBones)smrBonesMI;
+                t_getBones fnGetBones = (t_getBones)gBonesMethodInfo;
 
                 int lim = count < 16 ? count : 16;
                 for (int i = 0; i < lim; i++) {
@@ -242,7 +241,7 @@ void hook_botUpdate(void* instance) {
                     for (int s = 0; s < 3; s++) {
                         void* cand = skels[s];
                         if (!cand) continue;
-                        if (fnIsActive && !fnIsActive(cand, nullptr)) continue;
+                        if (fnIsActive && !fnIsActive(cand, gActiveMethodInfo)) continue;
                         skel = cand;
                         break;
                     }
@@ -253,7 +252,7 @@ void hook_botUpdate(void* instance) {
                     if (!body) continue;
                     if (!fnGetBones) continue;
 
-                    void* bonesArr = fnGetBones(body, nullptr);
+                    void* bonesArr = fnGetBones(body, gBonesMethodInfo);
                     if (!bonesArr) continue;
                     int len = *(int*)((uintptr_t)bonesArr + 0x18);
                     if (len < 99) continue;
@@ -264,17 +263,18 @@ void hook_botUpdate(void* instance) {
                         void* tr = *(void**)((uintptr_t)bonesArr + 0x20 + b * 8);
                         if (!tr) continue;
                         float pos[3] = {0,0,0};
-                        if (p_getPosInjected) p_getPosInjected(tr, pos);
+                        if (p_getPosInjected) p_getPosInjected(tr, pos, gPosMethodInfo);
                         bb.pos[b*3]   = pos[0];
                         bb.pos[b*3+1] = pos[1];
                         bb.pos[b*3+2] = pos[2];
                     }
                     gBots.push_back(bb);
                 }
+                __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "bots collected: %zu", gBots.size());
             }
         }
     }
-    if (orig_botUpdate) orig_botUpdate(instance);
+    if (orig_botUpdate) orig_botUpdate(instance, mi);
 }
 
 // ---------- меню ----------
@@ -294,6 +294,7 @@ void Changes(JNIEnv *env, jclass clazz, jobject obj, jint featNum, jstring featN
     switch (featNum) {
         case 0:
             espEnabled = (boolean != 0);
+            __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "ESP = %d", espEnabled);
             break;
         default:
             break;
@@ -303,11 +304,11 @@ void Changes(JNIEnv *env, jclass clazz, jobject obj, jint featNum, jstring featN
 // ---------- основной поток ----------
 void hack_thread() {
     while (!isLibraryLoaded(targetLibName)) sleep(1);
-    sleep(5);
+    sleep(10);
 
     initIl2cpp();
-    if (!il2cppDomain) { LOGI(OBFUSCATE("il2cppDomain null")); return; }
-    if (!p_resolve_icall) { LOGI(OBFUSCATE("resolve_icall null")); return; }
+    if (!il2cppDomain) { __android_log_print(ANDROID_LOG_ERROR, "Mod_Menu", "domain null"); return; }
+    if (!p_resolve_icall) { __android_log_print(ANDROID_LOG_ERROR, "Mod_Menu", "resolve null"); return; }
 
     p_getPosInjected = (t_getPos)p_resolve_icall("UnityEngine.Transform::get_position_Injected");
     p_getW2C = (t_getMatrix)p_resolve_icall("UnityEngine.Camera::get_worldToCameraMatrix_Injected");
@@ -320,23 +321,38 @@ void hack_thread() {
     p_glPop = (t_glPop)p_resolve_icall("UnityEngine.GL::PopMatrix");
     p_glLoadPixelMatrix = (t_glLoadPixelMatrix)p_resolve_icall("UnityEngine.GL::GLLoadPixelMatrixScript");
 
+    __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "icalls: pos=%p glBegin=%p glLoad=%p", p_getPosInjected, p_glBegin, p_glLoadPixelMatrix);
+
     void* camCls = findClass("UnityEngine", "Camera");
     if (camCls) {
-        void* renderMI = getMethodPtr(camCls, "Render", 0);
-        if (renderMI) {
-            DobbyHook(renderMI, (void*)hook_camRender, (void**)&orig_camRender);
+        gW2CMethodInfo = getMethodInfo(camCls, "get_worldToCameraMatrix_Injected", 1);
+        gProjMethodInfo = getMethodInfo(camCls, "get_projectionMatrix_Injected", 1);
+        void* renderPtr = getMethodPtr(camCls, "Render", 0);
+        if (renderPtr) {
+            DobbyHook(renderPtr, (void*)hook_camRender, (void**)&orig_camRender);
+            __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "Camera.Render hooked");
         }
     }
+
+    void* smrCls = findClass("UnityEngine", "SkinnedMeshRenderer");
+    if (smrCls) gBonesMethodInfo = getMethodInfo(smrCls, "get_bones", 0);
+
+    void* behCls = findClass("UnityEngine", "Behaviour");
+    if (behCls) gActiveMethodInfo = getMethodInfo(behCls, "get_isActiveAndEnabled", 0);
+
+    void* trCls = findClass("UnityEngine", "Transform");
+    if (trCls) gPosMethodInfo = getMethodInfo(trCls, "get_position_Injected", 1);
 
     gBotDirClass = findClass("ScarletWork.Training", "BotDirector");
     if (gBotDirClass) {
         gBotUpdatePtr = getMethodPtr(gBotDirClass, "Update", 0);
         if (gBotUpdatePtr) {
             DobbyHook(gBotUpdatePtr, (void*)hook_botUpdate, (void**)&orig_botUpdate);
+            __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "BotDirector.Update hooked");
         }
     }
 
-    LOGI(OBFUSCATE("ESP init done"));
+    __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "ESP init done");
 }
 
 __attribute__((constructor))
