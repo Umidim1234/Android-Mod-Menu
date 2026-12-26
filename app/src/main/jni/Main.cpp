@@ -10,7 +10,12 @@
 #include <iostream>
 #include <dlfcn.h>
 #include <cmath>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <android/log.h>
+
 #include "Includes/Logger.h"
 #include "Includes/obfuscate.h"
 #include "Includes/Utils.hpp"
@@ -19,295 +24,436 @@
 #include "Includes/Macros.h"
 #include "dobby.h"
 
-bool espEnabled = false;
-#define targetLibName OBFUSCATE("libil2cpp.so")
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ESP", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ESP", __VA_ARGS__)
 
-typedef void* (*t_domain_get)();
-typedef void** (*t_domain_get_assemblies)(void*, size_t*);
-typedef void* (*t_assembly_get_image)(void*);
-typedef void* (*t_class_from_name)(void*, const char*, const char*);
-typedef void* (*t_class_get_method_from_name)(void*, const char*, int);
-typedef void* (*t_resolve_icall)(const char*);
-typedef void* (*t_thread_attach)(void*);
+namespace {
 
-t_domain_get p_domain_get = nullptr;
-t_domain_get_assemblies p_domain_get_assemblies = nullptr;
-t_assembly_get_image p_assembly_get_image = nullptr;
-t_class_from_name p_class_from_name = nullptr;
-t_class_get_method_from_name p_class_get_method_from_name = nullptr;
-t_resolve_icall p_resolve_icall = nullptr;
-t_thread_attach p_thread_attach = nullptr;
+constexpr bool kDebugDiagonal = true;
 
-void* il2cppDomain = nullptr;
+std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_started{false};
+std::atomic<void*> g_botDirector{nullptr};
+std::atomic<uint64_t> g_directorTick{0};
 
-// icalls: ТОЛЬКО параметры метода (без MethodInfo)
-typedef void (*t_getPos)(void*, void*);              // self, out
-typedef void (*t_getMatrix)(void*, void*);           // self, out
-typedef int  (*t_getPix)(void*);                     // self
-typedef bool (*t_isActive)(void*);                   // self
-typedef bool (*t_rendEnabled)(void*);                // self
-typedef void* (*t_getMain)(void*);                   // static: mi? НЕТ — static, но в Frida getMainMI передавался
+void* g_domain = nullptr;
 
-typedef void (*t_glBegin)(int);
-typedef void (*t_glEnd)();
-typedef void (*t_glVertex3)(float,float,float);
-typedef void (*t_glImmColor)(float,float,float,float);
-typedef void (*t_glPush)();
-typedef void (*t_glPop)();
-typedef void (*t_glLoadPixelMatrix)(float,float,float,float);
+using DomainGetFn = void* (*)();
+using DomainGetAssembliesFn = const void** (*)(void* domain, size_t* size);
+using AssemblyGetImageFn = void* (*)(const void* assembly);
+using ClassFromNameFn = void* (*)(void* image, const char* ns, const char* name);
+using ImageGetClassCountFn = size_t (*)(void* image);
+using ImageGetClassFn = void* (*)(void* image, size_t index);
+using ClassGetNameFn = const char* (*)(void* klass);
+using ClassGetNamespaceFn = const char* (*)(void* klass);
+using ClassGetMethodFn = const void* (*)(void* klass, const char* name, int argc);
+using ResolveIcallFn = void* (*)(const char* name);
+using ThreadAttachFn = void* (*)(void* domain);
 
-t_getPos p_getPosInjected = nullptr;
-t_getMatrix p_getW2C = nullptr;
-t_getMatrix p_getProj = nullptr;
-t_getPix p_getPW = nullptr;
-t_getPix p_getPH = nullptr;
-t_isActive p_isActive = nullptr;
-t_rendEnabled p_rendEnabled = nullptr;
-t_glBegin p_glBegin = nullptr;
-t_glEnd p_glEnd = nullptr;
-t_glVertex3 p_glVertex3 = nullptr;
-t_glImmColor p_glImmColor = nullptr;
-t_glPush p_glPush = nullptr;
-t_glPop p_glPop = nullptr;
-t_glLoadPixelMatrix p_glLoadPixelMatrix = nullptr;
+DomainGetFn p_domain_get = nullptr;
+DomainGetAssembliesFn p_domain_get_assemblies = nullptr;
+AssemblyGetImageFn p_assembly_get_image = nullptr;
+ClassFromNameFn p_class_from_name = nullptr;
+ImageGetClassCountFn p_image_get_class_count = nullptr;
+ImageGetClassFn p_image_get_class = nullptr;
+ClassGetNameFn p_class_get_name = nullptr;
+ClassGetNamespaceFn p_class_get_namespace = nullptr;
+ClassGetMethodFn p_class_get_method = nullptr;
+ResolveIcallFn p_resolve_icall = nullptr;
+ThreadAttachFn p_thread_attach = nullptr;
 
-// указатели methodPointer для managed-методов (нужны только для хука/вызова через указатель)
-void* p_getBonesPtr = nullptr;       // *(void**)get_bones_mi
-void* p_getMainPtr = nullptr;        // *(void**)get_main_mi
-void* p_getMainMI = nullptr;         // MethodInfo* — нужен для вызова static get_main (по Frida)
+using BotUpdateFn = void (*)(void* self, const void* method);
+using FireOnPostRenderFn = void (*)(void* cam, const void* method);
+using GetBonesFn = void* (*)(void* self, const void* method);
+using GetMainFn = void* (*)(const void* method);
+using GetPixelFn = int (*)(void* self, const void* method);
 
-// ---------- состояние ----------
-float gView[16] = {0};
-float gProj[16] = {0};
-int gW = 2400, gH = 1080;
-bool gCamReady = false;
-void* gMainCamera = nullptr;
+BotUpdateFn orig_BotDirector_Update = nullptr;
+FireOnPostRenderFn orig_Camera_FireOnPostRender = nullptr;
+GetBonesFn g_getBones = nullptr;
+GetMainFn g_getMain = nullptr;
+GetPixelFn g_getPixelWidth = nullptr;
+GetPixelFn g_getPixelHeight = nullptr;
 
-struct BotEntity {
-    void* bonesArr;
-    int blen;
-};
-std::vector<BotEntity> gBots;
+using GetPositionInjectedFn = void (*)(void* transform, float* outVec3);
+using GetMatrixInjectedFn = void (*)(void* camera, float* outMatrix);
+using GLBeginFn = void (*)(int mode);
+using GLEndFn = void (*)();
+using GLVertex3Fn = void (*)(float x, float y, float z);
+using GLImmediateColorFn = void (*)(float r, float g, float b, float a);
+using GLPushPopFn = void (*)();
+using GLLoadPixelMatrixFn = void (*)(float left, float right, float bottom, float top);
 
-// ---------- il2cpp ----------
-void initIl2cpp() {
-    void* h = dlopen("libil2cpp.so", RTLD_LAZY);
-    if (!h) { __android_log_print(ANDROID_LOG_ERROR, "Mod_Menu", "dlopen fail"); return; }
-    p_domain_get = (t_domain_get)dlsym(h, "il2cpp_domain_get");
-    p_domain_get_assemblies = (t_domain_get_assemblies)dlsym(h, "il2cpp_domain_get_assemblies");
-    p_assembly_get_image = (t_assembly_get_image)dlsym(h, "il2cpp_assembly_get_image");
-    p_class_from_name = (t_class_from_name)dlsym(h, "il2cpp_class_from_name");
-    p_class_get_method_from_name = (t_class_get_method_from_name)dlsym(h, "il2cpp_class_get_method_from_name");
-    p_resolve_icall = (t_resolve_icall)dlsym(h, "il2cpp_resolve_icall");
-    p_thread_attach = (t_thread_attach)dlsym(h, "il2cpp_thread_attach");
+GetPositionInjectedFn g_getPositionInjected = nullptr;
+GetMatrixInjectedFn g_getWorldToCameraMatrix = nullptr;
+GetMatrixInjectedFn g_getProjectionMatrix = nullptr;
+GLBeginFn g_glBegin = nullptr;
+GLEndFn g_glEnd = nullptr;
+GLVertex3Fn g_glVertex3 = nullptr;
+GLImmediateColorFn g_glImmediateColor = nullptr;
+GLPushPopFn g_glPushMatrix = nullptr;
+GLPushPopFn g_glPopMatrix = nullptr;
+GLLoadPixelMatrixFn g_glLoadPixelMatrix = nullptr;
 
-    if (!p_domain_get || !p_thread_attach) return;
-    il2cppDomain = p_domain_get();
-    if (!il2cppDomain) return;
-    p_thread_attach(il2cppDomain);
-}
+void* klass_BotDirector = nullptr;
+void* klass_Camera = nullptr;
+void* klass_SkinnedMeshRenderer = nullptr;
 
-void* findClass(const char* ns, const char* name) {
-    if (!il2cppDomain || !p_domain_get_assemblies || !p_assembly_get_image || !p_class_from_name) return nullptr;
-    size_t size = 0;
-    void** assemblies = p_domain_get_assemblies(il2cppDomain, &size);
-    if (!assemblies) return nullptr;
-    for (size_t i = 0; i < size; i++) {
-        void* a = assemblies[i];
-        if (!a) continue;
-        void* img = p_assembly_get_image(a);
-        if (!img) continue;
-        void* cls = p_class_from_name(img, ns, name);
-        if (cls) return cls;
-    }
-    return nullptr;
-}
+const void* mi_BotUpdate = nullptr;
+const void* mi_FireOnPostRender = nullptr;
+const void* mi_getBones = nullptr;
+const void* mi_getMain = nullptr;
+const void* mi_getPixelWidth = nullptr;
+const void* mi_getPixelHeight = nullptr;
 
-void* getMethodMI(void* cls, const char* name, int argc) {
-    if (!cls || !p_class_get_method_from_name) return nullptr;
-    return p_class_get_method_from_name(cls, name, argc);
-}
+void* ptr_BotUpdate = nullptr;
+void* ptr_FireOnPostRender = nullptr;
+void* ptr_getBones = nullptr;
+void* ptr_getMain = nullptr;
+void* ptr_getPixelWidth = nullptr;
+void* ptr_getPixelHeight = nullptr;
 
-void* getMethodPtr(void* cls, const char* name, int argc) {
-    void* mi = getMethodMI(cls, name, argc);
-    if (!mi) return nullptr;
-    return *(void**)mi;
-}
-
-// ---------- проекция ----------
-bool project(const float v[16], const float p[16], int W, int H, float x, float y, float z, float &sx, float &sy) {
-    float vx = v[0]*x + v[4]*y + v[8]*z  + v[12];
-    float vy = v[1]*x + v[5]*y + v[9]*z  + v[13];
-    float vz = v[2]*x + v[6]*y + v[10]*z + v[14];
-    float vw = v[3]*x + v[7]*y + v[11]*z + v[15];
-
-    float cx = p[0]*vx + p[4]*vy + p[8]*vz  + p[12]*vw;
-    float cy = p[1]*vx + p[5]*vy + p[9]*vz  + p[13]*vw;
-    float cz = p[2]*vx + p[6]*vy + p[10]*vz + p[14]*vw;
-    float cw = p[3]*vx + p[7]*vy + p[11]*vz + p[15]*vw;
-
-    if (cw < 0.001f) return false;
-    if (std::isnan(cw) || std::isinf(cw)) return false;
-    float nx = cx / cw;
-    float ny = cy / cw;
-    sx = (nx + 1.0f) * 0.5f * W;
-    sy = (1.0f - ny) * 0.5f * H;
-    if (std::isnan(sx) || std::isnan(sy) || std::isinf(sx) || std::isinf(sy)) return false;
-    if (sx < -10000 || sx > 10000 || sy < -10000 || sy > 10000) return false;
-    return true;
-}
-
-// ---------- рисование (один-в-один с Frida) ----------
-static const int BONE_PAIRS[][2] = {
+const int kBonePairs[][2] = {
     {0,1},{1,2},{2,3},{3,4},{4,5},{5,6},
     {4,8},{8,9},{9,10},{10,11},
     {4,41},{41,42},{42,43},{43,44},
     {0,80},{80,81},{81,82},{82,83},
-    {0,89},{89,90},{90,91},{91,92},
+    {0,89},{89,90},{90,91},{91,92}
 };
 
-const int LINE_THICK = 2;
-const float Z_DEPTH = 0.0f;
+struct Segment { float x1, y1, x2, y2; };
 
-void thickLine(float x1, float y1, float x2, float y2) {
-    for (int dx = -LINE_THICK; dx <= LINE_THICK; dx++)
-        for (int dy = -LINE_THICK; dy <= LINE_THICK; dy++) {
-            p_glVertex3(x1 + dx, y1 + dy, Z_DEPTH);
-            p_glVertex3(x2 + dx, y2 + dy, Z_DEPTH);
-        }
+bool looksPtr(void* p) {
+    uintptr_t value = reinterpret_cast<uintptr_t>(p);
+    return value > 0x10000 && (value & 7) == 0;
+}
+void* readPtr(void* obj, int offset) {
+    return *reinterpret_cast<void**>(reinterpret_cast<char*>(obj) + offset);
+}
+int readInt(void* obj, int offset) {
+    return *reinterpret_cast<int*>(reinterpret_cast<char*>(obj) + offset);
+}
+const char* klassName(void* obj) {
+    if (!looksPtr(obj) || !p_class_get_name) return "";
+    void* klass = *reinterpret_cast<void**>(obj);
+    if (!looksPtr(klass)) return "";
+    const char* name = p_class_get_name(klass);
+    return name ? name : "";
 }
 
-void drawEsp() {
-    if (!espEnabled || !gCamReady || gBots.empty()) return;
-    if (!p_glBegin || !p_glEnd || !p_glVertex3 || !p_glImmColor || !p_glPush || !p_glPop || !p_glLoadPixelMatrix) return;
-
-    p_glPush();
-    p_glLoadPixelMatrix(0, (float)gW, (float)gH, 0);
-    p_glBegin(1);
-    p_glImmColor(1.0f, 0.25f, 0.25f, 1.0f);
-
-    for (auto &e : gBots) {
-        float pos[99][3];
-        int blen = e.blen < 99 ? e.blen : 99;
-        memset(pos, 0, sizeof(pos));
-
-        for (int b = 0; b < blen; b++) {
-            void* tr = *(void**)((uintptr_t)e.bonesArr + 0x20 + b * 8);
-            if (!tr) continue;
-            float p3[3] = {0,0,0};
-            if (p_getPosInjected) p_getPosInjected(tr, p3);
-            pos[b][0] = p3[0]; pos[b][1] = p3[1]; pos[b][2] = p3[2];
-        }
-
-        float sx[99], sy[99];
-        bool ok[99];
-        for (int i = 0; i < 99; i++) {
-            if (pos[i][0] == 0 && pos[i][1] == 0 && pos[i][2] == 0) { ok[i] = false; continue; }
-            float x, y;
-            if (project(gView, gProj, gW, gH, pos[i][0], pos[i][1], pos[i][2], x, y)) {
-                sx[i] = x; sy[i] = y; ok[i] = true;
-            } else ok[i] = false;
-        }
-        for (auto &pair : BONE_PAIRS) {
-            if (!ok[pair[0]] || !ok[pair[1]]) continue;
-            thickLine(sx[pair[0]], sy[pair[0]], sx[pair[1]], sy[pair[1]]);
-        }
-    }
-
-    p_glEnd();
-    p_glPop();
-}
-
-// ---------- вспомогательные проверки (как в Frida) ----------
-bool isSMR(void* p) {
-    if (!p) return false;
-    // Простая проверка: читаем class, но нам нужно il2cpp_object_get_class + class_is_assignable.
-    // Упрощаем: проверяем, что указатель не null и читается — этого достаточно для отбора _body.
-    // Более точную проверку можно добавить, но в Frida она работала через obj_get_class.
-    return true;
-}
-
-void* pickBody(void* skel) {
-    if (!skel) return nullptr;
-    size_t offs[] = {0x240, 0x248, 0x368, 0x370};
-    for (auto off : offs) {
-        void* p = *(void**)((uintptr_t)skel + off);
-        if (p) return p;
+void* findClass(const char* name, const char* preferredNs) {
+    if (!g_domain) return nullptr;
+    size_t assemblyCount = 0;
+    const void** assemblies = p_domain_get_assemblies(g_domain, &assemblyCount);
+    if (!assemblies) return nullptr;
+    for (size_t i = 0; i < assemblyCount; ++i) {
+        void* image = p_assembly_get_image(assemblies[i]);
+        if (!image) continue;
+        void* klass = p_class_from_name(image, preferredNs, name);
+        if (klass) return klass;
     }
     return nullptr;
 }
 
-bool getBonesArray(void* bodyPtr, void*& outArr, int& outLen) {
-    if (!bodyPtr || !p_getBonesPtr) return false;
-    typedef void* (*t_getBones)(void*);  // instance: только self, БЕЗ MethodInfo
-    t_getBones fn = (t_getBones)p_getBonesPtr;
-    void* arr = fn(bodyPtr);
-    if (!arr) return false;
-    int len = *(int*)((uintptr_t)arr + 0x18);
-    if (len < 10 || len > 250) return false;
-    outArr = arr;
-    outLen = len;
+bool getMethod(void* klass, const char* name, int argc,
+               const void** outMethod, void** outPointer) {
+    if (!klass) return false;
+    const void* method = p_class_get_method(klass, name, argc);
+    void* pointer = method ? *reinterpret_cast<void* const*>(method) : nullptr;
+    LOGI("method %s argc=%d mi=%p ptr=%p", name, argc, (void*)method, pointer);
+    if (outMethod) *outMethod = method;
+    if (outPointer) *outPointer = pointer;
+    return method && pointer;
+}
+
+template <typename T>
+bool resolveIcall(const char* name, T& out) {
+    if (out) return true;
+    out = reinterpret_cast<T>(p_resolve_icall(name));
+    LOGI("icall %s = %p", name, reinterpret_cast<void*>(out));
+    return out != nullptr;
+}
+
+bool resolveIcalls() {
+    bool ok = true;
+    ok = resolveIcall("UnityEngine.Transform::get_position_Injected", g_getPositionInjected) && ok;
+    ok = resolveIcall("UnityEngine.Camera::get_worldToCameraMatrix_Injected", g_getWorldToCameraMatrix) && ok;
+    ok = resolveIcall("UnityEngine.Camera::get_projectionMatrix_Injected", g_getProjectionMatrix) && ok;
+    ok = resolveIcall("UnityEngine.GL::Begin", g_glBegin) && ok;
+    ok = resolveIcall("UnityEngine.GL::End", g_glEnd) && ok;
+    ok = resolveIcall("UnityEngine.GL::Vertex3", g_glVertex3) && ok;
+    ok = resolveIcall("UnityEngine.GL::ImmediateColor", g_glImmediateColor) && ok;
+    ok = resolveIcall("UnityEngine.GL::PushMatrix", g_glPushMatrix) && ok;
+    ok = resolveIcall("UnityEngine.GL::PopMatrix", g_glPopMatrix) && ok;
+    ok = resolveIcall("UnityEngine.GL::GLLoadPixelMatrixScript", g_glLoadPixelMatrix) && ok;
+    return ok;
+}
+
+bool projectPoint(const float pos[3], const float v[16], const float p[16],
+                  int width, int height, float out[2]) {
+    float x = pos[0], y = pos[1], z = pos[2];
+    float vx = v[0]*x + v[4]*y + v[8]*z  + v[12];
+    float vy = v[1]*x + v[5]*y + v[9]*z  + v[13];
+    float vz = v[2]*x + v[6]*y + v[10]*z + v[14];
+    float vw = v[3]*x + v[7]*y + v[11]*z + v[15];
+    float cx = p[0]*vx + p[4]*vy + p[8]*vz  + p[12]*vw;
+    float cy = p[1]*vx + p[5]*vy + p[9]*vz  + p[13]*vw;
+    float cw = p[3]*vx + p[7]*vy + p[11]*vz + p[15]*vw;
+    if (!std::isfinite(cw) || cw < 0.001f) return false;
+    float sx = (cx / cw + 1.0f) * 0.5f * (float)width;
+    float sy = (1.0f - cy / cw) * 0.5f * (float)height;
+    if (!std::isfinite(sx) || !std::isfinite(sy)) return false;
+    if (sx < -(float)width || sx > 2.0f * (float)width) return false;
+    if (sy < -(float)height || sy > 2.0f * (float)height) return false;
+    out[0] = sx; out[1] = sy;
     return true;
 }
 
-// ---------- хуки ----------
-typedef void (*t_camRender)(void*, void*);
-t_camRender orig_camRender = nullptr;
+void DrawESP(void* cam) {
+    static int calls = 0;
+    ++calls;
+    bool shouldLog = (calls % 180 == 0);
 
-void hook_camRender(void* cam, void* mi) {
-    if (orig_camRender) orig_camRender(cam, mi);
+    int width = g_getPixelWidth(cam, mi_getPixelWidth);
+    int height = g_getPixelHeight(cam, mi_getPixelHeight);
+    if (width <= 0 || height <= 0) {
+        if (shouldLog) LOGE("bad camera size cam=%p size=%dx%d", cam, width, height);
+        return;
+    }
 
-    if (!espEnabled || !cam) return;
-    if (!p_getW2C || !p_getProj) return;
+    std::vector<Segment> segments;
+    segments.reserve(512);
 
-    // matrix, W/H — как в Frida, без MethodInfo
-    p_getW2C(cam, gView);
-    p_getProj(cam, gProj);
-    if (p_getPW) gW = p_getPW(cam);
-    if (p_getPH) gH = p_getPH(cam);
-    gCamReady = true;
-    drawEsp();
+    void* director = g_botDirector.load();
+    uint64_t tick = g_directorTick.load();
+
+    static uint64_t lastTick = 0;
+    static int staleCalls = 0;
+    bool directorFresh = false;
+    if (director && tick != 0) {
+        if (tick != lastTick) { lastTick = tick; staleCalls = 0; directorFresh = true; }
+        else { ++staleCalls; directorFresh = staleCalls <= 600; }
+    }
+
+    int botCount = 0;
+
+    if (directorFresh && looksPtr(director)) {
+        float view[16] = {};
+        float proj[16] = {};
+        g_getWorldToCameraMatrix(cam, view);
+        g_getProjectionMatrix(cam, proj);
+
+        void* list = readPtr(director, 0x28);
+        if (looksPtr(list)) {
+            void* items = readPtr(list, 0x10);
+            int count = readInt(list, 0x18);
+            int itemsLength = looksPtr(items) ? readInt(items, 0x18) : 0;
+
+            if (looksPtr(items) && count >= 0 && count <= 128 && count <= itemsLength) {
+                botCount = count;
+                void** bots = reinterpret_cast<void**>(reinterpret_cast<char*>(items) + 0x20);
+
+                for (int i = 0; i < count; ++i) {
+                    void* bot = bots[i];
+                    if (!looksPtr(bot)) continue;
+
+                    void* skeleton = readPtr(bot, 0x50);
+                    if (!looksPtr(skeleton)) continue;
+
+                    void* body = nullptr;
+                    const int bodyOffsets[] = {0x240, 0x248, 0x368, 0x370};
+                    for (int offset : bodyOffsets) {
+                        void* candidate = readPtr(skeleton, offset);
+                        if (looksPtr(candidate) &&
+                            std::strcmp(klassName(candidate), "SkinnedMeshRenderer") == 0) {
+                            body = candidate;
+                            break;
+                        }
+                    }
+                    if (!body) continue;
+
+                    void* bones = g_getBones(body, mi_getBones);
+                    if (!looksPtr(bones)) continue;
+
+                    int boneCount = readInt(bones, 0x18);
+                    if (boneCount <= 92 || boneCount > 256) continue;
+
+                    void** boneData = reinterpret_cast<void**>(
+                        reinterpret_cast<char*>(bones) + 0x20);
+
+                    bool needed[99] = {};
+                    for (const auto& pair : kBonePairs) {
+                        needed[pair[0]] = true;
+                        needed[pair[1]] = true;
+                    }
+
+                    float screen[99][2] = {};
+                    bool ok[99] = {};
+
+                    for (int j = 0; j < 99 && j < boneCount; ++j) {
+                        if (!needed[j]) continue;
+                        void* transform = boneData[j];
+                        if (!looksPtr(transform)) continue;
+                        float pos[3] = {};
+                        g_getPositionInjected(transform, pos);
+                        ok[j] = projectPoint(pos, view, proj, width, height, screen[j]);
+                    }
+
+                    for (const auto& pair : kBonePairs) {
+                        int a = pair[0], b = pair[1];
+                        if (ok[a] && ok[b]) {
+                            segments.push_back({screen[a][0], screen[a][1],
+                                                screen[b][0], screen[b][1]});
+                        }
+                    }
+                }
+            } else if (shouldLog) {
+                LOGE("bad bot list list=%p items=%p count=%d itemsLength=%d",
+                     list, items, count, itemsLength);
+            }
+        }
+    }
+
+    if (shouldLog) {
+        void* mainCam = g_getMain ? g_getMain(mi_getMain) : nullptr;
+        LOGI("draw cam=%p main=%p director=%p fresh=%d bots=%d segments=%zu size=%dx%d",
+             cam, mainCam, director, directorFresh ? 1 : 0,
+             botCount, segments.size(), width, height);
+    }
+
+    g_glPushMatrix();
+    g_glLoadPixelMatrix(0.0f, (float)width, (float)height, 0.0f);
+    g_glBegin(1);
+    g_glImmediateColor(1.0f, 0.25f, 0.25f, 1.0f);
+
+    if (segments.empty() && kDebugDiagonal) {
+        g_glVertex3(0.0f, 0.0f, 0.0f);
+        g_glVertex3((float)width, (float)height, 0.0f);
+        g_glVertex3(0.0f, (float)height, 0.0f);
+        g_glVertex3((float)width, 0.0f, 0.0f);
+    } else {
+        for (const Segment& s : segments) {
+            g_glVertex3(s.x1, s.y1, 0.0f);
+            g_glVertex3(s.x2, s.y2, 0.0f);
+        }
+    }
+
+    g_glEnd();
+    g_glPopMatrix();
 }
 
-typedef void (*t_update)(void*, void*);
-t_update orig_botUpdate = nullptr;
-
-void hook_botUpdate(void* instance, void* mi) {
-    if (orig_botUpdate) orig_botUpdate(instance, mi);
-
-    if (!instance || !espEnabled) return;
-
-    gBots.clear();
-    void* list = *(void**)((uintptr_t)instance + 0x28);
-    if (!list) return;
-    void* items = *(void**)((uintptr_t)list + 0x10);
-    int count = *(int*)((uintptr_t)list + 0x18);
-    if (!items || count <= 0 || count > 100) return;
-
-    int lim = count < 20 ? count : 20;
-    for (int i = 0; i < lim; i++) {
-        void* bot = *(void**)((uintptr_t)items + 0x20 + i * 8);
-        if (!bot) continue;
-        void* skel = *(void**)((uintptr_t)bot + 0x50);
-        if (!skel) continue;
-        void* body = pickBody(skel);
-        if (!body) continue;
-        void* bonesArr = nullptr;
-        int blen = 0;
-        if (!getBonesArray(body, bonesArr, blen)) continue;
-        BotEntity e;
-        e.bonesArr = bonesArr;
-        e.blen = blen;
-        gBots.push_back(e);
-    }
-    static int lastCount = -1;
-    if (lastCount != (int)gBots.size()) {
-        __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "bots=%zu", gBots.size());
-        lastCount = (int)gBots.size();
-    }
+void hook_BotDirector_Update(void* self, const void* method) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) LOGI("BotDirector.Update fired self=%p method=%p", self, (void*)method);
+    g_botDirector.store(self);
+    g_directorTick.fetch_add(1);
+    if (orig_BotDirector_Update) orig_BotDirector_Update(self, method);
 }
 
-// ---------- меню ----------
+void hook_Camera_FireOnPostRender(void* cam, const void* method) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) LOGI("Camera.FireOnPostRender fired cam=%p method=%p", cam, (void*)method);
+    if (g_enabled.load() && looksPtr(cam)) DrawESP(cam);
+    if (orig_Camera_FireOnPostRender) orig_Camera_FireOnPostRender(cam, method);
+}
+
+template <typename T>
+bool loadSym(void* handle, const char* name, T& out, bool required = true) {
+    out = reinterpret_cast<T>(dlsym(handle, name));
+    LOGI("dlsym %s = %p", name, reinterpret_cast<void*>(out));
+    return !required || out != nullptr;
+}
+
+bool resolveApi(void* handle) {
+    bool ok = true;
+    ok = loadSym(handle, "il2cpp_domain_get", p_domain_get) && ok;
+    ok = loadSym(handle, "il2cpp_domain_get_assemblies", p_domain_get_assemblies) && ok;
+    ok = loadSym(handle, "il2cpp_assembly_get_image", p_assembly_get_image) && ok;
+    ok = loadSym(handle, "il2cpp_class_from_name", p_class_from_name) && ok;
+    ok = loadSym(handle, "il2cpp_class_get_name", p_class_get_name) && ok;
+    ok = loadSym(handle, "il2cpp_class_get_namespace", p_class_get_namespace) && ok;
+    ok = loadSym(handle, "il2cpp_class_get_method_from_name", p_class_get_method) && ok;
+    ok = loadSym(handle, "il2cpp_resolve_icall", p_resolve_icall) && ok;
+    ok = loadSym(handle, "il2cpp_thread_attach", p_thread_attach) && ok;
+    loadSym(handle, "il2cpp_image_get_class_count", p_image_get_class_count, false);
+    loadSym(handle, "il2cpp_image_get_class", p_image_get_class, false);
+    return ok;
+}
+
+void InitThread() {
+    LOGI("init thread started");
+    void* handle = nullptr;
+    for (int i = 0; i < 600 && !handle; ++i) {
+        handle = dlopen("libil2cpp.so", RTLD_NOW);
+        if (!handle) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (!handle) { LOGE("dlopen fail"); return; }
+    LOGI("libil2cpp handle=%p", handle);
+    if (!resolveApi(handle)) { LOGE("missing il2cpp API"); return; }
+
+    bool attached = false, ready = false;
+    for (int attempt = 0; attempt < 240 && !ready; ++attempt) {
+        if (!g_domain) g_domain = p_domain_get();
+        if (g_domain && !attached) attached = p_thread_attach(g_domain) != nullptr;
+        if (g_domain && attached) {
+            if (!klass_BotDirector) klass_BotDirector = findClass("BotDirector", "ScarletWork.Training");
+            if (!klass_Camera) klass_Camera = findClass("Camera", "UnityEngine");
+            if (!klass_SkinnedMeshRenderer) klass_SkinnedMeshRenderer = findClass("SkinnedMeshRenderer", "UnityEngine");
+
+            if (klass_BotDirector && !mi_BotUpdate)
+                getMethod(klass_BotDirector, "Update", 0, &mi_BotUpdate, &ptr_BotUpdate);
+            if (klass_Camera && !mi_FireOnPostRender) {
+                if (!getMethod(klass_Camera, "FireOnPostRender", 1, &mi_FireOnPostRender, &ptr_FireOnPostRender))
+                    getMethod(klass_Camera, "FireOnPostRender", 0, &mi_FireOnPostRender, &ptr_FireOnPostRender);
+            }
+            if (klass_Camera && !mi_getMain)
+                getMethod(klass_Camera, "get_main", 0, &mi_getMain, &ptr_getMain);
+            if (klass_Camera && !mi_getPixelWidth)
+                getMethod(klass_Camera, "get_pixelWidth", 0, &mi_getPixelWidth, &ptr_getPixelWidth);
+            if (klass_Camera && !mi_getPixelHeight)
+                getMethod(klass_Camera, "get_pixelHeight", 0, &mi_getPixelHeight, &ptr_getPixelHeight);
+            if (klass_SkinnedMeshRenderer && !mi_getBones)
+                getMethod(klass_SkinnedMeshRenderer, "get_bones", 0, &mi_getBones, &ptr_getBones);
+
+            bool icalls = resolveIcalls();
+            ready = klass_BotDirector && klass_Camera && klass_SkinnedMeshRenderer &&
+                    ptr_BotUpdate && ptr_FireOnPostRender && ptr_getBones &&
+                    ptr_getMain && ptr_getPixelWidth && ptr_getPixelHeight && icalls;
+        }
+        if (!ready) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    if (!ready) {
+        LOGE("init timeout domain=%p attached=%d BD=%p Cam=%p SMR=%p botU=%p fire=%p",
+             g_domain, attached ? 1 : 0, klass_BotDirector, klass_Camera,
+             klass_SkinnedMeshRenderer, ptr_BotUpdate, ptr_FireOnPostRender);
+        return;
+    }
+
+    g_getBones = reinterpret_cast<GetBonesFn>(ptr_getBones);
+    g_getMain = reinterpret_cast<GetMainFn>(ptr_getMain);
+    g_getPixelWidth = reinterpret_cast<GetPixelFn>(ptr_getPixelWidth);
+    g_getPixelHeight = reinterpret_cast<GetPixelFn>(ptr_getPixelHeight);
+
+    int r1 = DobbyHook(ptr_BotUpdate, (void*)hook_BotDirector_Update, (void**)&orig_BotDirector_Update);
+    LOGI("Hook BotDirector.Update result=%d orig=%p", r1, (void*)orig_BotDirector_Update);
+    int r2 = DobbyHook(ptr_FireOnPostRender, (void*)hook_Camera_FireOnPostRender, (void**)&orig_Camera_FireOnPostRender);
+    LOGI("Hook Camera.FireOnPostRender result=%d orig=%p", r2, (void*)orig_Camera_FireOnPostRender);
+}
+
+} // namespace
+
+void SetESPEnabled(bool enabled) {
+    g_enabled.store(enabled);
+    LOGI("SetESPEnabled(%d)", enabled ? 1 : 0);
+}
+
+void StartESP() {
+    if (g_started.exchange(true)) return;
+    std::thread(InitThread).detach();
+}
+
+// ===== LGL Mod Menu hooks =====
 jobjectArray GetFeatureList(JNIEnv *env, jobject context) {
     jobjectArray ret;
     const char *features[] = {
@@ -321,75 +467,18 @@ jobjectArray GetFeatureList(JNIEnv *env, jobject context) {
 }
 
 void Changes(JNIEnv *env, jclass clazz, jobject obj, jint featNum, jstring featName, jint value, jlong Lvalue, jboolean boolean, jstring text) {
+    LOGI("Changes featNum=%d bool=%d", (int)featNum, (int)boolean);
     switch (featNum) {
         case 0:
-            espEnabled = (boolean != 0);
-            __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "ESP=%d", espEnabled);
+            SetESPEnabled(boolean != 0);
             break;
         default:
             break;
     }
 }
 
-// ---------- hack_thread ----------
-void hack_thread() {
-    while (!isLibraryLoaded(targetLibName)) sleep(1);
-    sleep(10);
-
-    initIl2cpp();
-    if (!il2cppDomain) { __android_log_print(ANDROID_LOG_ERROR, "Mod_Menu", "domain null"); return; }
-    if (!p_resolve_icall) { __android_log_print(ANDROID_LOG_ERROR, "Mod_Menu", "resolve null"); return; }
-
-    p_getPosInjected = (t_getPos)p_resolve_icall("UnityEngine.Transform::get_position_Injected");
-    p_getW2C = (t_getMatrix)p_resolve_icall("UnityEngine.Camera::get_worldToCameraMatrix_Injected");
-    p_getProj = (t_getMatrix)p_resolve_icall("UnityEngine.Camera::get_projectionMatrix_Injected");
-    p_glBegin = (t_glBegin)p_resolve_icall("UnityEngine.GL::Begin");
-    p_glEnd = (t_glEnd)p_resolve_icall("UnityEngine.GL::End");
-    p_glVertex3 = (t_glVertex3)p_resolve_icall("UnityEngine.GL::Vertex3");
-    p_glImmColor = (t_glImmColor)p_resolve_icall("UnityEngine.GL::ImmediateColor");
-    p_glPush = (t_glPush)p_resolve_icall("UnityEngine.GL::PushMatrix");
-    p_glPop = (t_glPop)p_resolve_icall("UnityEngine.GL::PopMatrix");
-    p_glLoadPixelMatrix = (t_glLoadPixelMatrix)p_resolve_icall("UnityEngine.GL::GLLoadPixelMatrixScript");
-
-    __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "icalls: pos=%p w2c=%p proj=%p glBegin=%p glV=%p glL=%p",
-        p_getPosInjected, p_getW2C, p_getProj, p_glBegin, p_glVertex3, p_glLoadPixelMatrix);
-
-    // SkinnedMeshRenderer.get_bones
-    void* smrCls = findClass("UnityEngine", "SkinnedMeshRenderer");
-    if (smrCls) {
-        p_getBonesPtr = getMethodPtr(smrCls, "get_bones", 0);
-        __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "get_bones ptr=%p", p_getBonesPtr);
-    }
-
-    // Camera.get_pixelWidth/Height, get_main
-    void* camCls = findClass("UnityEngine", "Camera");
-    if (camCls) {
-        p_getPW = (t_getPix)getMethodPtr(camCls, "get_pixelWidth", 0);
-        p_getPH = (t_getPix)getMethodPtr(camCls, "get_pixelHeight", 0);
-        p_getMainMI = getMethodMI(camCls, "get_main", 0);
-        __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "cam pw=%p ph=%p get_main=%p", p_getPW, p_getPH, p_getMainMI);
-
-        void* renderPtr = getMethodPtr(camCls, "Render", 0);
-        if (renderPtr) {
-            DobbyHook(renderPtr, (void*)hook_camRender, (void**)&orig_camRender);
-            __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "Camera.Render hooked");
-        }
-    }
-
-    // BotDirector.Update
-    void* botDirCls = findClass("ScarletWork.Training", "BotDirector");
-    if (botDirCls) {
-        void* botUpdatePtr = getMethodPtr(botDirCls, "Update", 0);
-        if (botUpdatePtr) {
-            DobbyHook(botUpdatePtr, (void*)hook_botUpdate, (void**)&orig_botUpdate);
-            __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "BotDirector.Update hooked");
-        }
-    }
-
-    __android_log_print(ANDROID_LOG_INFO, "Mod_Menu", "ESP init done");
-}
-
 __attribute__((constructor))
 void lib_main() {
-    std::thread(hack_thread).detach();
+    LOGI("lib_main constructor");
+    StartESP();
 }
