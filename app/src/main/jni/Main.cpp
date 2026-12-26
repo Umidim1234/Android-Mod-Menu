@@ -178,25 +178,32 @@ void drawEsp() {
 }
 
 // ---------- хуки ----------
-typedef void (*t_firePost)(void*, void*);
-t_firePost orig_firePost = nullptr;
+typedef void (*t_camRender)(void*, void*);
+t_camRender orig_camRender = nullptr;
 
-void hook_firePost(void* cam, void* mi) {
+void hook_camRender(void* cam, void* mi) {
+    static bool logged = false;
+    if (!logged) { LOGI(OBFUSCATE("Camera.Render called cam=%p"), cam); logged = true; }
+
+    if (orig_camRender) orig_camRender(cam, mi);
+
     if (cam) {
         if (p_getW2C) p_getW2C(cam, gView);
         if (p_getProj) p_getProj(cam, gProj);
-        gW = 2400;  // твой экран
+        gW = 2400;
         gH = 1080;
         gCamReady = true;
         drawEsp();
     }
-    if (orig_firePost) orig_firePost(cam, mi);
 }
 
 typedef void (*t_update)(void*);
 t_update orig_botUpdate = nullptr;
 
 void hook_botUpdate(void* instance) {
+    static bool logged = false;
+    if (!logged) { LOGI(OBFUSCATE("BotDirector.Update called inst=%p"), instance); logged = true; }
+
     if (instance && espEnabled) {
         gBots.clear();
         void* list = *(void**)((uintptr_t)instance + 0x28);
@@ -204,30 +211,50 @@ void hook_botUpdate(void* instance) {
             void* items = *(void**)((uintptr_t)list + 0x10);
             int count = *(int*)((uintptr_t)list + 0x18);
             if (items && count > 0) {
+                static void* smrBonesMI = nullptr;
+                if (!smrBonesMI) {
+                    void* smrCls = findClass("UnityEngine", "SkinnedMeshRenderer");
+                    if (smrCls) smrBonesMI = getMethodPtr(smrCls, "get_bones", 0);
+                }
+                static void* behActiveMI = nullptr;
+                if (!behActiveMI) {
+                    void* behCls = findClass("UnityEngine", "Behaviour");
+                    if (behCls) behActiveMI = getMethodPtr(behCls, "get_isActiveAndEnabled", 0);
+                }
+                typedef bool (*t_isActive)(void*, void*);
+                t_isActive fnIsActive = (t_isActive)behActiveMI;
+                typedef void* (*t_getBones)(void*, void*);
+                t_getBones fnGetBones = (t_getBones)smrBonesMI;
+
                 int lim = count < 16 ? count : 16;
                 for (int i = 0; i < lim; i++) {
                     void* bot = *(void**)((uintptr_t)items + 0x20 + i * 8);
                     if (!bot) continue;
                     int hp = *(int*)((uintptr_t)bot + 0x94);
                     if (hp <= 0) continue;
-                    void* skel = *(void**)((uintptr_t)bot + 0x50);
+
+                    void* skels[3] = {
+                        *(void**)((uintptr_t)bot + 0x18),
+                        *(void**)((uintptr_t)bot + 0x20),
+                        *(void**)((uintptr_t)bot + 0x50)
+                    };
+                    void* skel = nullptr;
+                    for (int s = 0; s < 3; s++) {
+                        void* cand = skels[s];
+                        if (!cand) continue;
+                        if (fnIsActive && !fnIsActive(cand, nullptr)) continue;
+                        skel = cand;
+                        break;
+                    }
                     if (!skel) continue;
+
                     void* body = *(void**)((uintptr_t)skel + 0x240);
                     if (!body) body = *(void**)((uintptr_t)skel + 0x368);
                     if (!body) continue;
+                    if (!fnGetBones) continue;
 
-                    static void* smrBonesMI = nullptr;
-                    if (!smrBonesMI) {
-                        void* smrCls = findClass("UnityEngine", "SkinnedMeshRenderer");
-                        if (smrCls) smrBonesMI = getMethodPtr(smrCls, "get_bones", 0);
-                    }
-                    if (!smrBonesMI) continue;
-
-                    typedef void* (*t_getBones)(void*, void*);
-                    t_getBones fn = (t_getBones)smrBonesMI;
-                    void* bonesArr = fn(body, nullptr);
+                    void* bonesArr = fnGetBones(body, nullptr);
                     if (!bonesArr) continue;
-
                     int len = *(int*)((uintptr_t)bonesArr + 0x18);
                     if (len < 99) continue;
 
@@ -238,7 +265,7 @@ void hook_botUpdate(void* instance) {
                         if (!tr) continue;
                         float pos[3] = {0,0,0};
                         if (p_getPosInjected) p_getPosInjected(tr, pos);
-                        bb.pos[b*3] = pos[0];
+                        bb.pos[b*3]   = pos[0];
                         bb.pos[b*3+1] = pos[1];
                         bb.pos[b*3+2] = pos[2];
                     }
@@ -276,11 +303,11 @@ void Changes(JNIEnv *env, jclass clazz, jobject obj, jint featNum, jstring featN
 // ---------- основной поток ----------
 void hack_thread() {
     while (!isLibraryLoaded(targetLibName)) sleep(1);
-    sleep(5);  // ждём, пока Unity поднимется
+    sleep(5);
 
     initIl2cpp();
-    if (!il2cppDomain) { return; }
-    if (!p_resolve_icall) { return; }
+    if (!il2cppDomain) { LOGI(OBFUSCATE("il2cppDomain null")); return; }
+    if (!p_resolve_icall) { LOGI(OBFUSCATE("resolve_icall null")); return; }
 
     p_getPosInjected = (t_getPos)p_resolve_icall("UnityEngine.Transform::get_position_Injected");
     p_getW2C = (t_getMatrix)p_resolve_icall("UnityEngine.Camera::get_worldToCameraMatrix_Injected");
@@ -295,9 +322,9 @@ void hack_thread() {
 
     void* camCls = findClass("UnityEngine", "Camera");
     if (camCls) {
-        void* fireMI = getMethodPtr(camCls, "FireOnPostRender", 1);
-        if (fireMI) {
-            DobbyHook(fireMI, (void*)hook_firePost, (void**)&orig_firePost);
+        void* renderMI = getMethodPtr(camCls, "Render", 0);
+        if (renderMI) {
+            DobbyHook(renderMI, (void*)hook_camRender, (void**)&orig_camRender);
         }
     }
 
@@ -308,6 +335,8 @@ void hack_thread() {
             DobbyHook(gBotUpdatePtr, (void*)hook_botUpdate, (void**)&orig_botUpdate);
         }
     }
+
+    LOGI(OBFUSCATE("ESP init done"));
 }
 
 __attribute__((constructor))
