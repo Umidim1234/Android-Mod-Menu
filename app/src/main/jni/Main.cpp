@@ -57,6 +57,7 @@ static std::atomic<bool> g_enabled{false};
 static std::atomic<bool> g_init_started{false};
 static std::atomic<uintptr_t> g_bot_director{0};
 static std::atomic<uint64_t> g_director_ticks{0};
+static std::atomic<bool> g_il2cpp_ready{false};
 static uint64_t g_render_frames = 0;
 
 extern "C" void SetESPEnabled(bool enabled) {
@@ -64,7 +65,6 @@ extern "C" void SetESPEnabled(bool enabled) {
     LOGI("SetESPEnabled -> %s", enabled ? "true" : "false");
 }
 
-// ============ mem_safe ============
 namespace mem_safe {
 
 struct MemRange { uintptr_t start; uintptr_t end; };
@@ -154,7 +154,6 @@ inline bool IsValidManagedObject(void* obj) {
     return IsAlignedPtr(klass, 8) && IsAddressReadable(klass, 16);
 }
 
-// NEW: Unity native object alive check (m_CachedPtr at +0x10)
 inline bool IsAliveUnityObject(void* obj) {
     if (!IsValidManagedObject(obj)) return false;
     uintptr_t cached_ptr = 0;
@@ -164,7 +163,6 @@ inline bool IsAliveUnityObject(void* obj) {
 
 }  // namespace mem_safe
 
-// ============ il2cpp API ============
 struct Il2CppDomain;
 struct Il2CppAssembly;
 struct Il2CppImage;
@@ -445,7 +443,6 @@ void Hooked_BotDirector_Update(void* self, const MethodInfo* method) {
     }
 }
 
-// Render thread attach + render
 void Hooked_Camera_FireOnPostRender(void* cam, const MethodInfo* method) {
     static thread_local bool t_il2cpp_attached = false;
     if (!t_il2cpp_attached && il2cpp_api::domain_get && il2cpp_api::thread_attach) {
@@ -459,6 +456,25 @@ void Hooked_Camera_FireOnPostRender(void* cam, const MethodInfo* method) {
     if (il2cpp_api::orig_Camera_FireOnPostRender) {
         il2cpp_api::orig_Camera_FireOnPostRender(cam, method);
     }
+}
+
+typedef void (*fn_il2cpp_init)(const char*);
+typedef void (*fn_il2cpp_init_utf16)(const uint16_t*);
+static fn_il2cpp_init orig_il2cpp_init = nullptr;
+static fn_il2cpp_init_utf16 orig_il2cpp_init_utf16 = nullptr;
+
+static void hooked_il2cpp_init(const char* domain_name) {
+    LOGI("il2cpp_init called domain=%s", domain_name ? domain_name : "(null)");
+    if (orig_il2cpp_init) orig_il2cpp_init(domain_name);
+    g_il2cpp_ready.store(true);
+    LOGI("il2cpp_init finished");
+}
+
+static void hooked_il2cpp_init_utf16(const uint16_t* domain_name) {
+    LOGI("il2cpp_init_utf16 called");
+    if (orig_il2cpp_init_utf16) orig_il2cpp_init_utf16(domain_name);
+    g_il2cpp_ready.store(true);
+    LOGI("il2cpp_init_utf16 finished");
 }
 
 template <typename T>
@@ -502,19 +518,44 @@ void InitWorkerThread() {
     if (!symbols_ok) { LOGE("Step 2/7 FAILED"); return; }
     LOGI("Step 2/7 OK");
 
-    LOGI("Step 3/7: waiting for domain");
-    Il2CppDomain* domain = nullptr;
-    for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
-        domain = il2cpp_api::domain_get();
-        if (domain) {
-            size_t count = 0;
-            const Il2CppAssembly** assemblies = il2cpp_api::domain_get_assemblies(domain, &count);
-            if (assemblies && count > 0) { LOGI("Step 3/7 OK: domain=%p assemblies=%zu", domain, count); break; }
+    LOGI("Step 2.5/7: hooking il2cpp_init");
+    void* init_ptr = dlsym(il2cpp_handle, "il2cpp_init");
+    if (init_ptr) {
+        if (DobbyHook(init_ptr, (void*)hooked_il2cpp_init, (void**)&orig_il2cpp_init) == 0) {
+            LOGI("il2cpp_init hooked");
+        } else {
+            LOGE("DobbyHook il2cpp_init failed");
         }
-        domain = nullptr;
+    } else {
+        LOGI("il2cpp_init not found, trying il2cpp_init_utf16");
+        void* init_utf16_ptr = dlsym(il2cpp_handle, "il2cpp_init_utf16");
+        if (init_utf16_ptr) {
+            if (DobbyHook(init_utf16_ptr, (void*)hooked_il2cpp_init_utf16, (void**)&orig_il2cpp_init_utf16) == 0) {
+                LOGI("il2cpp_init_utf16 hooked");
+            }
+        } else {
+            LOGE("Neither il2cpp_init nor il2cpp_init_utf16 found");
+        }
+    }
+
+    for (int i = 0; i < 120 && !g_il2cpp_ready.load(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
-    if (!domain) { LOGE("Step 3/7 TIMEOUT"); return; }
+    if (!g_il2cpp_ready.load()) {
+        LOGE("il2cpp_init never fired (60s timeout), abort");
+        return;
+    }
+    LOGI("Step 3/7: il2cpp_init done, getting domain");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    Il2CppDomain* domain = il2cpp_api::domain_get();
+    if (!domain) { LOGE("domain null"); return; }
+    size_t count = 0;
+    const Il2CppAssembly** assemblies = il2cpp_api::domain_get_assemblies(domain, &count);
+    if (!assemblies || count == 0) { LOGE("assemblies empty"); return; }
+    LOGI("Step 3/7 OK: domain=%p assemblies=%zu", domain, count);
+
     il2cpp_api::thread_attach(domain);
     mem_safe::RefreshMapsIfNeeded(true);
     LOGI("Step 3/7: attached");
@@ -547,13 +588,13 @@ void InitWorkerThread() {
     if (!engine_methods_ok) { LOGE("Step 5/7 FAILED"); return; }
     LOGI("Step 5/7 OK");
 
-    LOGI("Step 6/7: resolving hooks — BotDirector namespace ScarletWork.Training");
+    LOGI("Step 6/7: resolving BotDirector");
     Il2CppClass* klass_bot_director = FindClassAcrossAssemblies("ScarletWork.Training", "BotDirector");
     if (!klass_bot_director) {
-        LOGI("Fallback: trying empty namespace");
+        LOGI("Fallback: empty namespace");
         klass_bot_director = FindClassAcrossAssemblies("", "BotDirector");
     }
-    if (!klass_bot_director) { LOGE("Step 6/7 FAILED: BotDirector not found"); return; }
+    if (!klass_bot_director) { LOGE("Step 6/7 FAILED: BotDirector"); return; }
 
     const MethodInfo* mi_bot_update = nullptr;
     const MethodInfo* mi_cam_post_render = nullptr;
@@ -587,7 +628,6 @@ static void OnLibraryLoad() {
     }
 }
 
-// ============ LGL glue ============
 jobjectArray GetFeatureList(JNIEnv *env, jobject context) {
     jobjectArray ret;
     const char *features[] = { OBFUSCATE("Toggle_ESP") };
