@@ -18,58 +18,96 @@
 #include "Includes/Macros.h"
 #include "dobby.h"
 
-// =========================
-// НАСТРОЙКИ / ФЛАГИ
-// =========================
 bool espEnabled = false;
-
 #define targetLibName OBFUSCATE("libil2cpp.so")
 
-// =========================
-// IL2CPP API (dlsym)
-// =========================
-typedef void* (*t_il2cpp_domain_get)();
-typedef void** (*t_il2cpp_domain_get_assemblies)(void* domain, size_t* size);
-typedef void* (*t_il2cpp_assembly_get_image)(void* assembly);
-typedef void* (*t_il2cpp_class_from_name)(void* image, const char* ns, const char* name);
-typedef void* (*t_il2cpp_class_get_method_from_name)(void* klass, const char* name, int argc);
-typedef void* (*t_il2cpp_resolve_icall)(const char* name);
-typedef void* (*t_il2cpp_thread_attach)(void* domain);
+// ---------- il2cpp ----------
+typedef void* (*t_domain_get)();
+typedef void** (*t_domain_get_assemblies)(void*, size_t*);
+typedef void* (*t_assembly_get_image)(void*);
+typedef void* (*t_class_from_name)(void*, const char*, const char*);
+typedef void* (*t_class_get_method_from_name)(void*, const char*, int);
+typedef void* (*t_resolve_icall)(const char*);
+typedef void* (*t_thread_attach)(void*);
+typedef void* (*t_object_get_class)(void*);
+typedef void* (*t_class_get_name)(void*);
+typedef void* (*t_class_get_namespace)(void*);
 
-t_il2cpp_domain_get           p_domain_get = nullptr;
-t_il2cpp_domain_get_assemblies p_domain_get_assemblies = nullptr;
-t_il2cpp_assembly_get_image   p_assembly_get_image = nullptr;
-t_il2cpp_class_from_name      p_class_from_name = nullptr;
-t_il2cpp_class_get_method_from_name p_class_get_method_from_name = nullptr;
-t_il2cpp_resolve_icall        p_resolve_icall = nullptr;
-t_il2cpp_thread_attach        p_thread_attach = nullptr;
+t_domain_get p_domain_get = nullptr;
+t_domain_get_assemblies p_domain_get_assemblies = nullptr;
+t_assembly_get_image p_assembly_get_image = nullptr;
+t_class_from_name p_class_from_name = nullptr;
+t_class_get_method_from_name p_class_get_method_from_name = nullptr;
+t_resolve_icall p_resolve_icall = nullptr;
+t_thread_attach p_thread_attach = nullptr;
 
 void* il2cppDomain = nullptr;
 
+// ---------- icalls ----------
+typedef void (*t_getPos)(void*, void*);
+typedef void (*t_getMatrix)(void*, void*);
+typedef void (*t_glBegin)(int);
+typedef void (*t_glEnd)();
+typedef void (*t_glVertex3)(float,float,float);
+typedef void (*t_glImmColor)(float,float,float,float);
+typedef void (*t_glPush)();
+typedef void (*t_glPop)();
+typedef void (*t_glLoadPixelMatrix)(float,float,float,float);
+
+t_getPos p_getPosInjected = nullptr;
+t_getMatrix p_getW2C = nullptr;
+t_getMatrix p_getProj = nullptr;
+t_glBegin p_glBegin = nullptr;
+t_glEnd p_glEnd = nullptr;
+t_glVertex3 p_glVertex3 = nullptr;
+t_glImmColor p_glImmColor = nullptr;
+t_glPush p_glPush = nullptr;
+t_glPop p_glPop = nullptr;
+t_glLoadPixelMatrix p_glLoadPixelMatrix = nullptr;
+
+// ---------- Состояние ----------
+void* gCameraMain = nullptr;
+float gView[16] = {0};
+float gProj[16] = {0};
+int gW = 0, gH = 0;
+bool gCamReady = false;
+
+void* gBotDirClass = nullptr;
+void* gBotUpdatePtr = nullptr;
+
+struct BotBones {
+    float pos[99*3];
+};
+std::vector<BotBones> gBots;
+
+// ---------- il2cpp init ----------
 void initIl2cpp() {
     void* h = dlopen(OBFUSCATE("libil2cpp.so"), RTLD_LAZY);
     if (!h) return;
-    p_domain_get = (t_il2cpp_domain_get)dlsym(h, "il2cpp_domain_get");
-    p_domain_get_assemblies = (t_il2cpp_domain_get_assemblies)dlsym(h, "il2cpp_domain_get_assemblies");
-    p_assembly_get_image = (t_il2cpp_assembly_get_image)dlsym(h, "il2cpp_assembly_get_image");
-    p_class_from_name = (t_il2cpp_class_from_name)dlsym(h, "il2cpp_class_from_name");
-    p_class_get_method_from_name = (t_il2cpp_class_get_method_from_name)dlsym(h, "il2cpp_class_get_method_from_name");
-    p_resolve_icall = (t_il2cpp_resolve_icall)dlsym(h, "il2cpp_resolve_icall");
-    p_thread_attach = (t_il2cpp_thread_attach)dlsym(h, "il2cpp_thread_attach");
-    if (p_domain_get) {
-        il2cppDomain = p_domain_get();
-        if (p_thread_attach) p_thread_attach(il2cppDomain);
-    }
+    p_domain_get = (t_domain_get)dlsym(h, "il2cpp_domain_get");
+    p_domain_get_assemblies = (t_domain_get_assemblies)dlsym(h, "il2cpp_domain_get_assemblies");
+    p_assembly_get_image = (t_assembly_get_image)dlsym(h, "il2cpp_assembly_get_image");
+    p_class_from_name = (t_class_from_name)dlsym(h, "il2cpp_class_from_name");
+    p_class_get_method_from_name = (t_class_get_method_from_name)dlsym(h, "il2cpp_class_get_method_from_name");
+    p_resolve_icall = (t_resolve_icall)dlsym(h, "il2cpp_resolve_icall");
+    p_thread_attach = (t_thread_attach)dlsym(h, "il2cpp_thread_attach");
+
+    if (!p_domain_get || !p_thread_attach) return;
+
+    il2cppDomain = p_domain_get();
+    if (!il2cppDomain) return;
+    p_thread_attach(il2cppDomain);
 }
 
 void* findClass(const char* ns, const char* name) {
-    if (!p_domain_get || !p_domain_get_assemblies || !p_assembly_get_image || !p_class_from_name) return nullptr;
+    if (!il2cppDomain || !p_domain_get_assemblies || !p_assembly_get_image || !p_class_from_name) return nullptr;
     size_t size = 0;
     void** assemblies = p_domain_get_assemblies(il2cppDomain, &size);
+    if (!assemblies) return nullptr;
     for (size_t i = 0; i < size; i++) {
-        void* asm_ = assemblies[i];
-        if (!asm_) continue;
-        void* img = p_assembly_get_image(asm_);
+        void* a = assemblies[i];
+        if (!a) continue;
+        void* img = p_assembly_get_image(a);
         if (!img) continue;
         void* cls = p_class_from_name(img, ns, name);
         if (cls) return cls;
@@ -81,63 +119,10 @@ void* getMethodPtr(void* cls, const char* name, int argc) {
     if (!cls || !p_class_get_method_from_name) return nullptr;
     void* mi = p_class_get_method_from_name(cls, name, argc);
     if (!mi) return nullptr;
-    return *(void**)mi;  // methodPointer at +0x0
+    return *(void**)mi;
 }
 
-// =========================
-// ICALLS Unity (функции)
-// =========================
-typedef void (*t_getPos)(void* transform, void* outVec3);
-typedef void (*t_getMatrix)(void* camera, void* outMat);
-typedef int  (*t_getPixel)(void* camera);
-
-t_getPos p_getPosInjected = nullptr;
-t_getMatrix p_getW2C = nullptr;
-t_getMatrix p_getProj = nullptr;
-
-typedef void (*t_glBegin)(int);
-typedef void (*t_glEnd)();
-typedef void (*t_glVertex3)(float,float,float);
-typedef void (*t_glImmColor)(float,float,float,float);
-typedef void (*t_glPush)();
-typedef void (*t_glPop)();
-typedef void (*t_glLoadPixelMatrix)(float,float,float,float);
-
-t_glBegin p_glBegin = nullptr;
-t_glEnd p_glEnd = nullptr;
-t_glVertex3 p_glVertex3 = nullptr;
-t_glImmColor p_glImmColor = nullptr;
-t_glPush p_glPush = nullptr;
-t_glPop p_glPop = nullptr;
-t_glLoadPixelMatrix p_glLoadPixelMatrix = nullptr;
-
-// =========================
-// Камера (FireOnPostRender)
-// =========================
-void* gCameraMain = nullptr;         // Camera*
-void* gCameraMainMI = nullptr;       // MethodInfo* get_main
-float gView[16], gProj[16];
-int gW = 0, gH = 0;
-bool gCamReady = false;
-
-// BotDirector
-void* gBotDirClass = nullptr;
-void* gBotUpdatePtr = nullptr;
-
-// локальный игрок
-void* gLocalPlayerClass = nullptr;
-void* gLocalUpdatePtr = nullptr;
-
-// бот: массив Transform[]
-struct BotBones {
-    float pos[99 * 3];
-    bool used;
-};
-std::vector<BotBones> gBots;
-
-// =========================
-// проекция
-// =========================
+// ---------- Проекция ----------
 bool project(const float v[16], const float p[16], int W, int H, float x, float y, float z, float &sx, float &sy) {
     float vx = v[0]*x + v[4]*y + v[8]*z  + v[12];
     float vy = v[1]*x + v[5]*y + v[9]*z  + v[13];
@@ -157,9 +142,7 @@ bool project(const float v[16], const float p[16], int W, int H, float x, float 
     return true;
 }
 
-// =========================
-// Рисование скелета
-// =========================
+// ---------- Отрисовка ----------
 static const int BONE_PAIRS[][2] = {
     {0,1},{1,2},{2,3},{3,4},{4,5},{5,6},
     {4,8},{8,9},{9,10},{10,11},
@@ -199,36 +182,28 @@ void drawEsp() {
     p_glPop();
 }
 
-// =========================
-// Хуки
-// =========================
-
-// Camera.FireOnPostRender
-typedef void (*t_firePost)(void* cam, void* mi);
+// ---------- Хуки ----------
+typedef void (*t_firePost)(void*, void*);
 t_firePost orig_firePost = nullptr;
 
 void hook_firePost(void* cam, void* mi) {
     if (cam && cam == gCameraMain) {
         if (p_getW2C) p_getW2C(cam, gView);
         if (p_getProj) p_getProj(cam, gProj);
-        gW = 1800; // fallback — можно уточнить через pixelWidth
+        gW = 1800;
         gH = 1080;
-        // попробуем вызвать get_pixelWidth / get_pixelHeight через methodPointer
-        // (если не получится — W/H hardcode или через ivec)
         gCamReady = true;
         drawEsp();
     }
     if (orig_firePost) orig_firePost(cam, mi);
 }
 
-// BotDirector.Update
-typedef void (*t_update)(void* instance);
+typedef void (*t_update)(void*);
 t_update orig_botUpdate = nullptr;
 
 void hook_botUpdate(void* instance) {
     if (instance && espEnabled) {
         gBots.clear();
-        // _bots at +0x28 (List<ArenaBot>)
         void* list = *(void**)((uintptr_t)instance + 0x28);
         if (list) {
             void* items = *(void**)((uintptr_t)list + 0x10);
@@ -245,31 +220,30 @@ void hook_botUpdate(void* instance) {
                     void* body = *(void**)((uintptr_t)skel + 0x240);
                     if (!body) body = *(void**)((uintptr_t)skel + 0x368);
                     if (!body) continue;
-                    // get_bones
-                    void* bonesArr = nullptr;
-                    if (p_getPosInjected) {
-                        // вызов get_bones у SkinnedMeshRenderer
-                        static void* smrBonesMI = nullptr;
-                        if (!smrBonesMI) {
-                            void* smrCls = findClass("UnityEngine", "SkinnedMeshRenderer");
-                            smrBonesMI = getMethodPtr(smrCls, "get_bones", 0);
-                        }
-                        if (smrBonesMI) {
-                            typedef void* (*t_getBones)(void*, void*);
-                            t_getBones fn = (t_getBones)smrBonesMI;
-                            bonesArr = fn(body, nullptr);
-                        }
+
+                    // get_bones — instance method, передаём self
+                    static void* smrBonesMI = nullptr;
+                    if (!smrBonesMI) {
+                        void* smrCls = findClass("UnityEngine", "SkinnedMeshRenderer");
+                        if (smrCls) smrBonesMI = getMethodPtr(smrCls, "get_bones", 0);
                     }
+                    if (!smrBonesMI) continue;
+
+                    typedef void* (*t_getBones)(void*);
+                    t_getBones fn = (t_getBones)smrBonesMI;
+                    void* bonesArr = fn(body);
                     if (!bonesArr) continue;
+
                     int len = *(int*)((uintptr_t)bonesArr + 0x18);
                     if (len < 99) continue;
+
                     BotBones bb;
                     memset(bb.pos, 0, sizeof(bb.pos));
                     for (int b = 0; b < 99; b++) {
                         void* tr = *(void**)((uintptr_t)bonesArr + 0x20 + b * 8);
                         if (!tr) continue;
                         float pos[3] = {0,0,0};
-                        p_getPosInjected(tr, pos);
+                        if (p_getPosInjected) p_getPosInjected(tr, pos);
                         bb.pos[b*3] = pos[0];
                         bb.pos[b*3+1] = pos[1];
                         bb.pos[b*3+2] = pos[2];
@@ -282,9 +256,7 @@ void hook_botUpdate(void* instance) {
     if (orig_botUpdate) orig_botUpdate(instance);
 }
 
-// =========================
-// Меню
-// =========================
+// ---------- Меню ----------
 jobjectArray GetFeatureList(JNIEnv *env, jobject context) {
     jobjectArray ret;
     const char *features[] = {
@@ -307,45 +279,45 @@ void Changes(JNIEnv *env, jclass clazz, jobject obj, jint featNum, jstring featN
     }
 }
 
-// =========================
-// Инициализация
-// =========================
+// ---------- Основной поток ----------
 void hack_thread() {
     while (!isLibraryLoaded(targetLibName)) sleep(1);
+    sleep(3);  // il2cpp init
 
     initIl2cpp();
-    if (!il2cppDomain) return;
+    if (!il2cppDomain) { LOGI(OBFUSCATE("il2cppDomain null")); return; }
+    LOGI(OBFUSCATE("il2cppDomain=%p"), il2cppDomain);
+
+    if (!p_resolve_icall) { LOGI(OBFUSCATE("resolve_icall null")); return; }
 
     p_getPosInjected = (t_getPos)p_resolve_icall("UnityEngine.Transform::get_position_Injected");
     p_getW2C = (t_getMatrix)p_resolve_icall("UnityEngine.Camera::get_worldToCameraMatrix_Injected");
     p_getProj = (t_getMatrix)p_resolve_icall("UnityEngine.Camera::get_projectionMatrix_Injected");
-
     p_glBegin = (t_glBegin)p_resolve_icall("UnityEngine.GL::Begin");
-    p_glEnd   = (t_glEnd)p_resolve_icall("UnityEngine.GL::End");
+    p_glEnd = (t_glEnd)p_resolve_icall("UnityEngine.GL::End");
     p_glVertex3 = (t_glVertex3)p_resolve_icall("UnityEngine.GL::Vertex3");
     p_glImmColor = (t_glImmColor)p_resolve_icall("UnityEngine.GL::ImmediateColor");
     p_glPush = (t_glPush)p_resolve_icall("UnityEngine.GL::PushMatrix");
-    p_glPop  = (t_glPop)p_resolve_icall("UnityEngine.GL::PopMatrix");
+    p_glPop = (t_glPop)p_resolve_icall("UnityEngine.GL::PopMatrix");
     p_glLoadPixelMatrix = (t_glLoadPixelMatrix)p_resolve_icall("UnityEngine.GL::GLLoadPixelMatrixScript");
 
-    // Camera.get_main — static managed
     void* camCls = findClass("UnityEngine", "Camera");
+    LOGI(OBFUSCATE("camCls=%p"), camCls);
     if (camCls) {
-        gCameraMainMI = getMethodPtr(camCls, "get_main", 0);
-        // hook FireOnPostRender
         void* fireMI = getMethodPtr(camCls, "FireOnPostRender", 1);
+        LOGI(OBFUSCATE("fireMI=%p"), fireMI);
         if (fireMI) {
-            void* fp = fireMI;
-            if (DobbyHook(fp, (void*)hook_firePost, (void**)&orig_firePost) == 0) {
+            if (DobbyHook(fireMI, (void*)hook_firePost, (void**)&orig_firePost) == 0) {
                 LOGI(OBFUSCATE("Hooked FireOnPostRender"));
             }
         }
     }
 
-    // BotDirector
     gBotDirClass = findClass("ScarletWork.Training", "BotDirector");
+    LOGI(OBFUSCATE("botDirClass=%p"), gBotDirClass);
     if (gBotDirClass) {
         gBotUpdatePtr = getMethodPtr(gBotDirClass, "Update", 0);
+        LOGI(OBFUSCATE("botUpdatePtr=%p"), gBotUpdatePtr);
         if (gBotUpdatePtr) {
             if (DobbyHook(gBotUpdatePtr, (void*)hook_botUpdate, (void**)&orig_botUpdate) == 0) {
                 LOGI(OBFUSCATE("Hooked BotDirector.Update"));
