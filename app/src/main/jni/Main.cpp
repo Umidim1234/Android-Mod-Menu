@@ -10,7 +10,7 @@
 #include "dobby.h"
 #include <cmath>
 
-#define LOG_TAG "CF_ESP_FINAL"
+#define LOG_TAG "CF_ESP_RENDER"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
@@ -18,7 +18,7 @@ namespace {
 
 std::atomic<bool> g_esp_enabled{false};
 std::atomic<bool> g_worker_started{false};
-void* g_orig_fire_on_post_render = nullptr;
+void* g_orig_camera_render = nullptr;
 
 using Il2CppDomainGetFn = void* (*)();
 using Il2CppDomainGetAssembliesFn = const void** (*)(void* domain, size_t* size);
@@ -45,8 +45,6 @@ using IcallGlColor = void (*)(float, float, float, float);
 using IcallGlPush = void (*)();
 using IcallGlPop = void (*)();
 using IcallGlLoadPixelMatrix = void (*)(float, float, float, float);
-using IcallGetPos = void (*)(void* tr, float out[3]);
-using IcallMatrix = void (*)(void* cam, float mat[16]);
 
 static IcallGlBegin icall_gl_begin = nullptr;
 static IcallGlEnd icall_gl_end = nullptr;
@@ -55,9 +53,6 @@ static IcallGlColor icall_gl_color = nullptr;
 static IcallGlPush icall_gl_push = nullptr;
 static IcallGlPop icall_gl_pop = nullptr;
 static IcallGlLoadPixelMatrix icall_gl_loadpm = nullptr;
-static IcallGetPos icall_getpos = nullptr;
-static IcallMatrix icall_w2c = nullptr;
-static IcallMatrix icall_proj = nullptr;
 
 uintptr_t FindModuleBase(const char* module_name) {
     FILE* fp = std::fopen("/proc/self/maps", "r");
@@ -90,38 +85,14 @@ bool WaitForIl2Cpp(int max_attempts, int delay_ms) {
     return false;
 }
 
-bool project(const float v[16], const float p[16], float x, float y, float z, float& sx, float& sy, int W, int H)
-{
-    const float vx = v[0] * x + v[4] * y + v[8] * z + v[12];
-    const float vy = v[1] * x + v[5] * y + v[9] * z + v[13];
-    const float vz = v[2] * x + v[6] * y + v[10] * z + v[14];
-    const float vw = v[3] * x + v[7] * y + v[11] * z + v[15];
-
-    const float cx = p[0] * vx + p[4] * vy + p[8] * vz + p[12] * vw;
-    const float cy = p[1] * vx + p[5] * vy + p[9] * vz + p[13] * vw;
-    const float cw = p[3] * vx + p[7] * vy + p[11] * vz + p[15] * vw;
-
-    if (cw < 0.001f) return false;
-    float nx = cx / cw;
-    float ny = cy / cw;
-    sx = (nx + 1.0f) * 0.5f * W;
-    sy = (1.0f - ny) * 0.5f * H;
-    return true;
-}
-
-void HookedFireOnPostRender(void* cam, void* mi) {
-    if (g_orig_fire_on_post_render != nullptr) {
-        reinterpret_cast<void (*)(void*, void*)>(g_orig_fire_on_post_render)(cam, mi);
+void HookedCameraRender(void* cam, void* mi) {
+    if (g_orig_camera_render != nullptr) {
+        reinterpret_cast<void (*)(void*, void*)>(g_orig_camera_render)(cam, mi);
     }
 
     if (!g_esp_enabled.load()) return;
-    if (!icall_gl_begin || !icall_gl_end || !icall_gl_vertex3 || !icall_gl_color || !icall_gl_push || !icall_gl_pop || !icall_gl_loadpm || !icall_w2c || !icall_proj)
+    if (!icall_gl_begin || !icall_gl_end || !icall_gl_vertex3 || !icall_gl_color || !icall_gl_push || !icall_gl_pop || !icall_gl_loadpm)
         return;
-
-    float w2c[16] = {0};
-    float proj[16] = {0};
-    icall_w2c(cam, w2c);
-    icall_proj(cam, proj);
 
     const int W = 2400;
     const int H = 1080;
@@ -129,15 +100,14 @@ void HookedFireOnPostRender(void* cam, void* mi) {
     icall_gl_push();
     icall_gl_loadpm(0, (float)W, (float)H, 0);
     icall_gl_begin(1);
-    icall_gl_color(1.0f, 0.2f, 0.2f, 1.0f);
+    icall_gl_color(1.0f, 0.0f, 0.0f, 1.0f);
 
-    // ========= ТУТ БУДЕТ КВАДРАТ ESP КАК ТОЛЬКО НАЙДЁМ АКТОРА =========
-    // Пока тестовый квадрат!
-    icall_gl_vertex3(200.0f, 200.0f, -1.0f);
-    icall_gl_vertex3(400.0f, 200.0f, -1.0f);
-    icall_gl_vertex3(400.0f, 400.0f, -1.0f);
-    icall_gl_vertex3(200.0f, 400.0f, -1.0f);
-    icall_gl_vertex3(200.0f, 200.0f, -1.0f);
+    // Тестовый красный квадрат
+    icall_gl_vertex3(150.0f, 150.0f, -1.0f);
+    icall_gl_vertex3(450.0f, 150.0f, -1.0f);
+    icall_gl_vertex3(450.0f, 450.0f, -1.0f);
+    icall_gl_vertex3(150.0f, 450.0f, -1.0f);
+    icall_gl_vertex3(150.0f, 150.0f, -1.0f);
 
     icall_gl_end();
     icall_gl_pop();
@@ -174,11 +144,8 @@ void InitWorker() {
     icall_gl_push = reinterpret_cast<IcallGlPush>(api.resolve_icall("UnityEngine.GL::PushMatrix"));
     icall_gl_pop = reinterpret_cast<IcallGlPop>(api.resolve_icall("UnityEngine.GL::PopMatrix"));
     icall_gl_loadpm = reinterpret_cast<IcallGlLoadPixelMatrix>(api.resolve_icall("UnityEngine.GL::GLLoadPixelMatrixScript"));
-    icall_getpos = reinterpret_cast<IcallGetPos>(api.resolve_icall("UnityEngine.Transform::get_position_Injected"));
-    icall_w2c = reinterpret_cast<IcallMatrix>(api.resolve_icall("UnityEngine.Camera::get_worldToCameraMatrix_Injected"));
-    icall_proj = reinterpret_cast<IcallMatrix>(api.resolve_icall("UnityEngine.Camera::get_projectionMatrix_Injected"));
 
-    LOGI("✅ Все icalls загружены");
+    LOGI("✅ GL icalls загружены");
 
     void* domain = api.domain_get();
     if (!domain) {
@@ -200,11 +167,13 @@ void InitWorker() {
             void* cameraClass = api.class_from_name(image, "UnityEngine", "Camera");
             if (cameraClass) {
                 LOGI("✅ Класс Camera найден!");
-                void* fireOnPostRenderMi = api.class_get_method_from_name(cameraClass, "FireOnPostRender", 1);
-                if (fireOnPostRenderMi) {
-                    void* targetPtr = *(void**)fireOnPostRenderMi;
-                    int status = DobbyHook(targetPtr, reinterpret_cast<void*>(HookedFireOnPostRender), &g_orig_fire_on_post_render);
-                    LOGI("✅ FireOnPostRender хук установлен! status=%d", status);
+                void* renderMi = api.class_get_method_from_name(cameraClass, "Render", 0);
+                if (renderMi) {
+                    void* targetPtr = *(void**)renderMi;
+                    int status = DobbyHook(targetPtr, reinterpret_cast<void*>(HookedCameraRender), &g_orig_camera_render);
+                    LOGI("✅ Camera.Render хук установлен! status=%d", status);
+                } else {
+                    LOGE("❌ Метод Render не найден!");
                 }
             }
             break;
